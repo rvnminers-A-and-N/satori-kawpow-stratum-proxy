@@ -28,8 +28,17 @@ from typing import Set, List, Optional
 from datetime import datetime
 
 
-KAWPOW_EPOCH_LENGTH = 7500
-#EVRPROGPOW_EPOCH_LENGTH = 12000
+# Per-chain settings. "devnet" (the 7th argument) selects the test prefixes: Satori's devnet, or the
+# testnet/regtest of Ravencoin and Evrmore.
+CHAINS = {
+    #        address prefixes (P2PKH, P2SH)            epoch   fallback dev fund (address, share) if the node names none
+    "sat": {"main": (63, 125), "test": (45, 107), "epoch": 7500,
+            "devfund": {"main": ("sTr1PJGSuYUG3PM5SGUquUF3BEfKNVDkr7", 0.4), "test": ("kSTr1HBU9BV852BxH9gyVa7X1J2P2BYPav", 0.4)}},
+    "evr": {"main": (33, 92), "test": (111, 196), "epoch": 12000, "devfund": None},
+    "rvn": {"main": (60, 122), "test": (111, 196), "epoch": 7500, "devfund": None},
+}
+CHAIN = "sat"
+KAWPOW_EPOCH_LENGTH = CHAINS[CHAIN]["epoch"]
 hashratedict = {}
 
 def var_int(i: int) -> bytes:
@@ -55,6 +64,21 @@ def op_push(i: int) -> bytes:
         return b"\x4d" + i.to_bytes(2, "little")
     else:
         return b"\x4e" + i.to_bytes(4, "little")
+
+
+def address_script(address: str, devnet: bool) -> bytes:
+    """Output script for a base58 address of the selected chain (P2PKH or P2SH)."""
+    decoded = base58.b58decode_check(address)
+    p2pkh, p2sh = CHAINS[CHAIN]["test" if devnet else "main"]
+    if decoded[0] == p2pkh:
+        return b"\x76\xa9\x14" + decoded[1:] + b"\x88\xac"
+    if decoded[0] == p2sh:
+        return b"\xa9\x14" + decoded[1:] + b"\x87"
+    raise ValueError(f"{address} is not a {CHAIN} address")
+
+
+def tx_out(value: int, script: bytes) -> bytes:
+    return value.to_bytes(8, "little") + var_int(len(script)) + script
 
 
 def dsha256(b):
@@ -203,13 +227,13 @@ class StratumSession(RPCSession):
         address = split[0]
         if len(split) > 1:
             self.name = split[1]
-        addr_decoded = base58.b58decode_check(address)
-        # Accept both regular and script addresses
-        valid_prefixes = (45, 107) if self._devnet else (63, 125)  # K/k for devnet, S/s for mainnet
-        if addr_decoded[0] not in valid_prefixes:
+        try:
+            script = address_script(address, self._devnet)
+        except ValueError:
             raise RPCError(20, f"Invalid address {address}")
         if not self._state.pub_h160:
-            self._state.pub_h160 = address
+            # The coinbase pays this script (P2PKH or P2SH); pub_h160 keeps its name for the checks below
+            self._state.pub_h160 = script
         return True
 
     async def handle_submit(
@@ -512,13 +536,22 @@ async def stateUpdater(
                         + coinbase_script
                         + b"\xff"*4
                     )
-                    vout_to_miner = b"\x76\xa9\x14" + state.pub_h160 + b"\x88\xac"
-                    # Determine address based on network
-                    if devnet:
-                        dev_fund_address = "kSTr1HBU9BV852BxH9gyVa7X1J2P2BYPav"  # Devnet address
-                    else:
-                        dev_fund_address = "sTr1PJGSuYUG3PM5SGUquUF3BEfKNVDkr7"  # Mainnet address
-                    vout_to_devfund = b"\xa9\x14" + base58.b58decode_check(dev_fund_address)[1:]  + b"\x87"
+                    vout_to_miner = state.pub_h160
+
+                    # Dev fund: the address and minimum the node gives (Evrmore-based nodes put them in
+                    # coinbasetxn.minerdevfund); otherwise this chain's fallback, if it has one. The miner gets the
+                    # rest of coinbasevalue, so the coinbase never pays more than the node allows (bad-cb-amount).
+                    devfund_outputs = []
+                    minerdevfund = (json_obj["result"].get("coinbasetxn") or {}).get("minerdevfund") or {}
+                    fallback = CHAINS[CHAIN]["devfund"]
+                    if minerdevfund.get("addresses"):
+                        devfund_outputs.append((int(minerdevfund["minimumvalue"]),
+                                                address_script(minerdevfund["addresses"][0], devnet)))
+                    elif fallback:
+                        fund_address, share = fallback["test" if devnet else "main"]
+                        devfund_outputs.append((int(coinbase_sats_int * share), address_script(fund_address, devnet)))
+                    miner_sats = coinbase_sats_int - sum(v for v, _ in devfund_outputs)
+                    assert miner_sats >= 0, "dev fund larger than coinbasevalue"
 
                     # Concerning the default_witness_commitment:
                     # https://github.com/bitcoin/bips/blob/master/bip-0141.mediawiki#commitment-structure
@@ -529,21 +562,17 @@ async def stateUpdater(
 
                     witness_vout = bytes.fromhex(witness_hex)
 
+                    outputs = [tx_out(miner_sats, vout_to_miner)]
+                    outputs += [tx_out(v, script) for v, script in devfund_outputs]
+                    outputs.append(tx_out(0, witness_vout))
+                    vouts = var_int(len(outputs)) + b"".join(outputs)
+
                     state.coinbase_tx = (
                         int(1).to_bytes(4, "little")
                         + b"\x00\x01"
                         + b"\x01"
                         + coinbase_txin
-                        + b"\x03"
-                        + int(coinbase_sats_int*0.9).to_bytes(8, "little")
-                        + op_push(len(vout_to_miner))
-                        + vout_to_miner
-                        + int(coinbase_sats_int*0.4).to_bytes(8, "little")
-                        + op_push(len(vout_to_devfund))
-                        + vout_to_devfund
-                        + bytes(8)
-                        + op_push(len(witness_vout))
-                        + witness_vout
+                        + vouts
                         + b"\x01\x20"
                         + bytes(32)
                         + bytes(4)
@@ -553,16 +582,7 @@ async def stateUpdater(
                         int(1).to_bytes(4, "little")
                         + b"\x01"
                         + coinbase_txin
-                        + b"\x03"
-                        + int(coinbase_sats_int*0.9).to_bytes(8, "little")
-                        + op_push(len(vout_to_miner))
-                        + vout_to_miner
-                        + int(coinbase_sats_int*0.4).to_bytes(8, "little")
-                        + op_push(len(vout_to_devfund))
-                        + vout_to_devfund
-                        + bytes(8)
-                        + op_push(len(witness_vout))
-                        + witness_vout
+                        + vouts
                         + bytes(4)
                     )
                     state.coinbase_txid = dsha256(coinbase_no_wit)
@@ -644,7 +664,7 @@ if __name__ == "__main__":
         return bool(x)
 
     if len(sys.argv) < 7:
-        print("arguments must be: proxy_port, node_ip, node_username, node_password, node_port, listen_externally, (optional: devnet, verbose)")
+        print("arguments must be: proxy_port, node_ip, node_username, node_password, node_port, listen_externally, (optional: devnet, verbose, chain sat|evr|rvn)")
         exit(0)
 
     proxy_port = int(sys.argv[1])
@@ -659,6 +679,12 @@ if __name__ == "__main__":
         devnet = check_bool(sys.argv[7])
     if len(sys.argv) > 8:
         verbose = check_bool(sys.argv[8])
+    if len(sys.argv) > 9:
+        CHAIN = sys.argv[9].lower()
+        if CHAIN not in CHAINS:
+            print(f"chain must be one of {', '.join(CHAINS)}")
+            exit(0)
+        KAWPOW_EPOCH_LENGTH = CHAINS[CHAIN]["epoch"]
 
     if not os.path.exists("./submit_history"):
         os.mkdir("./submit_history")
