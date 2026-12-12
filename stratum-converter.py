@@ -438,13 +438,23 @@ async def stateUpdater(
                 prev_hash_hex: str = json_obj["result"]["previousblockhash"]
                 txs_list: List = json_obj["result"]["transactions"]
                 coinbase_sats_int: int = json_obj["result"]["coinbasevalue"]
-                witness_hex: str = json_obj["result"]["default_witness_commitment"]
+                # Absent when the node has segwit off; then the coinbase has no witness and no commitment
+                witness_hex: str = json_obj["result"].get("default_witness_commitment", "")
+                # Ravencoin/Evrmore round 12: optional coinbase outputs the node asks pool software to add.
+                # fee_split vetoes (FG-6) the node operator set with -fundveto / setfundveto, and mineable asset
+                # claims (assets_v2) the node selected; both are value-0 outputs, and leaving them out is valid.
+                feesplit = json_obj["result"].get("feesplit") or {}
+                veto_scripts: List[str] = feesplit.get("veto_scripts", [])
+                mineable = json_obj["result"].get("mineable") or {}
+                mineable_claims: List = [c for c in mineable.get("claims", []) if c.get("selected")]
+                template_extras = json.dumps([veto_scripts, mineable_claims], sort_keys=True)
                 coinbase_flags_hex: str = json_obj["result"]["coinbaseaux"]["flags"]
                 target_hex: str = json_obj["result"]["target"]
 
-                ts = int(time.time())
-                new_witness = witness_hex != state.current_commitment
-                state.current_commitment = witness_hex
+                # never below the node's mintime (median time past + 1), or the block is time-too-old
+                ts = max(int(time.time()), int(json_obj["result"].get("mintime", 0)))
+                new_witness = (witness_hex + template_extras) != state.current_commitment
+                state.current_commitment = witness_hex + template_extras
                 state.target = target_hex
                 state.bits = bits_hex
                 state.version = version_int
@@ -463,44 +473,15 @@ async def stateUpdater(
                         print('New block, update state')
                     new_block = True
 
-                    # Generate seed hash #
-                    if state.height == - 1 or height_int > state.height:
-                        if not state.seedHash:
-                            seed_hash = bytes(32)
-                            for _ in range(height_int // KAWPOW_EPOCH_LENGTH):
-                                k = sha3.keccak_256()
-                                k.update(seed_hash)
-                                seed_hash = k.digest()
-                            if verbose:
-                                print(f"Initialized seedhash to {seed_hash.hex()}")
-                            state.seedHash = seed_hash
-                        elif state.height % KAWPOW_EPOCH_LENGTH == 0:
-                            # Hashing is expensive, so want use the old val
-                            k = sha3.keccak_256()
-                            k.update(state.seedHash)
-                            seed_hash = k.digest()
-                            if verbose:
-                                print(f'updated seed hash to {seed_hash.hex()}')
-                            state.seedHash = seed_hash
-                    elif state.height > height_int:
-                        # Maybe a chain reorg?
-
-                        # If the difference between heights is greater than how far we are into the epoch
-                        if (
-                            state.height % KAWPOW_EPOCH_LENGTH
-                            - (state.height
-                            - height_int)
-                            < 0
-                        ):
-                            # We must go back an epoch; recalc
-                            seed_hash = bytes(32)
-                            for _ in range(height_int//KAWPOW_EPOCH_LENGTH):
-                                k = sha3.keccak_256()
-                                k.update(seed_hash)
-                                seed_hash = k.digest()
-                            print(f"Reverted seedhash to {seed_hash}")
-                            state.seedHash = seed_hash
-
+                    # Seed hash of the epoch of this height. Derived from the height each time (a few hundred keccak
+                    # rounds at most): the old update looked at the previous height, so the first job of every epoch
+                    # carried the last epoch's seed and miners hashed it with the wrong DAG.
+                    seed_hash = bytes(32)
+                    for _ in range(height_int // KAWPOW_EPOCH_LENGTH):
+                        k = sha3.keccak_256()
+                        k.update(seed_hash)
+                        seed_hash = k.digest()
+                    state.seedHash = seed_hash
                     # Done with seed hash #
                     state.height = height_int
 
@@ -560,23 +541,33 @@ async def stateUpdater(
                     # (This assumes that the txs are in the correct order, but I think
                     # that is a safe assumption)
 
-                    witness_vout = bytes.fromhex(witness_hex)
-
                     outputs = [tx_out(miner_sats, vout_to_miner)]
                     outputs += [tx_out(v, script) for v, script in devfund_outputs]
-                    outputs.append(tx_out(0, witness_vout))
+                    # Mineable claims: the miner's output is its own script plus the claim's asset suffix (the
+                    # miner script must be one of mineable.bases: P2PKH and P2SH are), the fund output is complete
+                    if vout_to_miner[:3] == b"\x76\xa9\x14" or vout_to_miner[:2] == b"\xa9\x14":
+                        for claim in mineable_claims[: int(mineable.get("claim_limit", 0))]:
+                            outputs.append(tx_out(0, vout_to_miner + bytes.fromhex(claim["miner_script_suffix"])))
+                            if claim.get("fund_script"):
+                                outputs.append(tx_out(0, bytes.fromhex(claim["fund_script"])))
+                    outputs += [tx_out(0, bytes.fromhex(v)) for v in veto_scripts]
+                    if witness_hex:
+                        outputs.append(tx_out(0, bytes.fromhex(witness_hex)))
                     vouts = var_int(len(outputs)) + b"".join(outputs)
 
-                    state.coinbase_tx = (
-                        int(1).to_bytes(4, "little")
-                        + b"\x00\x01"
-                        + b"\x01"
-                        + coinbase_txin
-                        + vouts
-                        + b"\x01\x20"
-                        + bytes(32)
-                        + bytes(4)
-                    )
+                    if witness_hex:
+                        state.coinbase_tx = (
+                            int(1).to_bytes(4, "little")
+                            + b"\x00\x01"
+                            + b"\x01"
+                            + coinbase_txin
+                            + vouts
+                            + b"\x01\x20"
+                            + bytes(32)
+                            + bytes(4)
+                        )
+                    else:
+                        state.coinbase_tx = int(1).to_bytes(4, "little") + b"\x01" + coinbase_txin + vouts + bytes(4)
 
                     coinbase_no_wit = (
                         int(1).to_bytes(4, "little")
