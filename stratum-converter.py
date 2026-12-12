@@ -69,6 +69,57 @@ def tx_out(value: int, script: bytes) -> bytes:
 def dsha256(b):
     return sha256(sha256(b).digest()).digest()
 
+
+def devfund_outputs(devfund) -> List:
+    """The outputs of a template's `devfund` object (dev_fund, BIP9 bit 22) as (value, script) pairs.
+
+    The node resolves the payee list for the template's height: in 'split' mode every payee gets its share (the
+    rounding remainder is already in the first payee's amount), in 'rotation' mode the one payee whose turn it is gets
+    all of it. Each is paid to its exact script. A list that can't be read raises: its block would be bad-cb-devfund.
+    """
+    mode = devfund.get('mode')
+    outs = devfund.get('outputs') or []
+    if mode not in ('split', 'rotation'):
+        raise ValueError(f'devfund mode {mode!r} is not split or rotation')
+    if not outs or (mode == 'rotation' and len(outs) != 1):
+        raise ValueError(f'devfund in {mode} mode with {len(outs)} outputs')
+    result = []
+    for o in outs:
+        script = bytes.fromhex(o['script'])
+        amount = int(o['amount'])
+        if not script or amount < 0:
+            raise ValueError(f'devfund output {o!r}')
+        result.append((amount, script))
+    if sum(v for v, _ in result) != int(devfund['amount']):
+        raise ValueError(f"devfund outputs do not add up to its amount {devfund['amount']}")
+    return result
+
+
+def required_outputs(result, testnet: bool, coinbase_sats: int) -> List:
+    """The outputs the coinbase must make out of coinbasevalue, as (value, script) pairs.
+
+    Evrmore's miner dev fund (coinbasetxn.minerdevfund): its minimumvalue (of subsidy + fees, not the fee_split
+    payout) to the first address. Once dev_fund is active with a payee list, the template also has `devfund`, owed on
+    top: every output of it. Where the list pays the miner dev fund's own script, one output carries both amounts
+    (the rules add up per script). coinbasevalue holds both.
+    """
+    minerdevfund = (result.get('coinbasetxn') or {}).get('minerdevfund')
+    outputs = []
+    if minerdevfund is None:
+        if not testnet:  # an older node: the old rule
+            outputs.append((int(coinbase_sats * 0.1), address_script(FALLBACK_DEVFUND_ADDRESS, False)))
+    elif minerdevfund.get('addresses'):
+        outputs.append((int(minerdevfund['minimumvalue']), address_script(minerdevfund['addresses'][0], testnet)))
+    if result.get('devfund') is not None:
+        for value, script in devfund_outputs(result['devfund']):
+            if outputs and outputs[0][1] == script:
+                outputs[0] = (outputs[0][0] + value, script)
+            else:
+                outputs.append((value, script))
+    if sum(v for v, _ in outputs) > coinbase_sats:
+        raise ValueError('dev fund larger than coinbasevalue')
+    return outputs
+
 def merkle_from_txids(txids: List[bytes]):
     # https://github.com/maaku/python-bitcoin/blob/master/bitcoin/merkle.py
     if not txids:
@@ -360,9 +411,10 @@ async def stateUpdater(state: TemplateState, old_states, drop_after, node_url: s
                 veto_scripts: List[str] = feesplit.get('veto_scripts', [])
                 mineable = json_obj['result'].get('mineable') or {}
                 mineable_claims: List = [c for c in mineable.get('claims', []) if c.get('selected')]
-                # The dev fund the node requires: its addresses and minimum (of subsidy + fees, not the payout)
-                minerdevfund = (json_obj['result'].get('coinbasetxn') or {}).get('minerdevfund')
-                template_extras = json.dumps([veto_scripts, mineable_claims, minerdevfund], sort_keys=True)
+                # The dev funds the node requires (miner dev fund and dev_fund list), read before the state changes:
+                # a template whose fund can't be paid is refused
+                devfund_outputs_list = required_outputs(json_obj['result'], testnet, coinbase_sats_int)
+                template_extras = json.dumps([veto_scripts, mineable_claims, [(v, s.hex()) for v, s in devfund_outputs_list]], sort_keys=True)
                 coinbase_flags_hex: str = json_obj['result']['coinbaseaux']['flags']
                 target_hex: str = json_obj['result']['target']
 
@@ -425,13 +477,9 @@ async def stateUpdater(state: TemplateState, old_states, drop_after, node_url: s
                     # coinbasevalue is subsidy + fees + the fee_split pool payout (FP-1). The dev fund share is of
                     # subsidy + fees only (FP-4), so take the node's minimum instead of 10% of coinbasevalue: that
                     # paid 10% of the payout to the fund, and the mainnet address on testnet failed
-                    # bad-cb-minerdevfund. A node with no dev fund (regtest) gives no addresses: no output.
-                    devfund_outputs = []
-                    if minerdevfund is None:
-                        if not testnet:  # an older node: the old rule
-                            devfund_outputs.append((int(coinbase_sats_int * 0.1), address_script(FALLBACK_DEVFUND_ADDRESS, False)))
-                    elif minerdevfund.get('addresses'):
-                        devfund_outputs.append((int(minerdevfund['minimumvalue']), address_script(minerdevfund['addresses'][0], testnet)))
+                    # bad-cb-minerdevfund. A node with no dev fund (regtest) gives no addresses: no output. The dev_fund
+                    # list's outputs (split or rotation) come out of coinbasevalue too (required_outputs).
+                    devfund_outputs = devfund_outputs_list
                     miner_sats = coinbase_sats_int - sum(v for v, _ in devfund_outputs)
 
                     # Concerning the default_witness_commitment:
