@@ -20,6 +20,11 @@ from datetime import datetime
 KAWPOW_EPOCH_LENGTH = 12000
 hashratedict = {}
 
+# Address prefixes (P2PKH, P2SH): main network, and testnet/regtest
+PREFIXES = {False: (33, 92), True: (111, 196)}
+# The dev fund address used when the node does not name one (older nodes); main network only
+FALLBACK_DEVFUND_ADDRESS = "eHNUGzw8ZG9PGC8gKtnneyMaQXQTtAUm98"
+
 def var_int(i: int) -> bytes:
     # https://en.bitcoin.it/wiki/Protocol_specification#Variable_length_integer
     # https://github.com/bitcoin/bitcoin/blob/efe1ee0d8d7f82150789f1f6840f139289628a2b/src/serialize.h#L247
@@ -43,6 +48,22 @@ def op_push(i: int) -> bytes:
         return b'\x4d'+i.to_bytes(2, 'little')
     else:
         return b'\x4e'+i.to_bytes(4, 'little')
+
+
+def address_script(address: str, testnet: bool) -> bytes:
+    """Output script for a base58 Evrmore address (P2PKH or P2SH)."""
+    decoded = base58.b58decode_check(address)
+    p2pkh, p2sh = PREFIXES[testnet]
+    if decoded[0] == p2pkh:
+        return b'\x76\xa9\x14' + decoded[1:] + b'\x88\xac'
+    if decoded[0] == p2sh:
+        return b'\xa9\x14' + decoded[1:] + b'\x87'
+    raise ValueError(f'{address} is not an Evrmore address')
+
+
+def tx_out(value: int, script: bytes) -> bytes:
+    # The script length is a CompactSize, not a push opcode (op_push is wrong from 76 bytes on)
+    return value.to_bytes(8, 'little') + var_int(len(script)) + script
 
 
 def dsha256(b):
@@ -163,7 +184,9 @@ class StratumSession(RPCSession):
     async def handle_authorize(self, username: str, password: str):
         # The first address that connects is the one that is used
         address = username.split('.')[0]
-        if base58.b58decode_check(address)[0] != (111 if self._testnet else 33):
+        try:
+            address_script(address, self._testnet)
+        except ValueError:
             raise RPCError(20, f'Invalid address {address}')
         if not self._state.address:
             self._state.address = address
@@ -328,13 +351,25 @@ async def stateUpdater(state: TemplateState, old_states, drop_after, node_url: s
                 prev_hash_hex: str = json_obj['result']['previousblockhash']
                 txs_list: List = json_obj['result']['transactions']
                 coinbase_sats_int: int = json_obj['result']['coinbasevalue'] 
-                witness_hex: str = json_obj['result']['default_witness_commitment']
+                # Absent when the node has segwit off; then the coinbase has no witness and no commitment
+                witness_hex: str = json_obj['result'].get('default_witness_commitment', '')
+                # Round 12 (fee_split, assets_v2): optional value-0 coinbase outputs the node asks for. fee_split
+                # vetoes the operator set with -fundveto / setfundveto (FG-6), and the mineable asset claims the
+                # node selected. Leaving them out is valid.
+                feesplit = json_obj['result'].get('feesplit') or {}
+                veto_scripts: List[str] = feesplit.get('veto_scripts', [])
+                mineable = json_obj['result'].get('mineable') or {}
+                mineable_claims: List = [c for c in mineable.get('claims', []) if c.get('selected')]
+                # The dev fund the node requires: its addresses and minimum (of subsidy + fees, not the payout)
+                minerdevfund = (json_obj['result'].get('coinbasetxn') or {}).get('minerdevfund')
+                template_extras = json.dumps([veto_scripts, mineable_claims, minerdevfund], sort_keys=True)
                 coinbase_flags_hex: str = json_obj['result']['coinbaseaux']['flags']
                 target_hex: str = json_obj['result']['target']
 
-                ts = int(time.time())
-                new_witness = witness_hex != state.current_commitment
-                state.current_commitment = witness_hex
+                # never below the node's mintime (median time past + 1), or the block is time-too-old
+                ts = max(int(time.time()), int(json_obj['result'].get('mintime', 0)))
+                new_witness = (witness_hex + template_extras) != state.current_commitment
+                state.current_commitment = witness_hex + template_extras
                 state.target = target_hex
                 state.bits = bits_hex
                 state.version = version_int
@@ -352,37 +387,15 @@ async def stateUpdater(state: TemplateState, old_states, drop_after, node_url: s
                     print('New block, update state')
                     new_block = True
 
-                    # Generate seed hash #
-                    if state.height == - 1 or height_int > state.height:
-                        if not state.seedHash:
-                            seed_hash = bytes(32)
-                            for _ in range(height_int//KAWPOW_EPOCH_LENGTH):
-                                k = sha3.keccak_256()
-                                k.update(seed_hash)
-                                seed_hash = k.digest()
-                            print(f'Initialized seedhash to {seed_hash.hex()}')
-                            state.seedHash = seed_hash
-                        elif state.height % KAWPOW_EPOCH_LENGTH == 0:
-                            # Hashing is expensive, so want use the old val
-                            k = sha3.keccak_256()
-                            k.update(state.seedHash)
-                            seed_hash = k.digest()
-                            print(f'updated seed hash to {seed_hash.hex()}')
-                            state.seedHash = seed_hash
-                    elif state.height > height_int:
-                        # Maybe a chain reorg?
-                        
-                        # If the difference between heights is greater than how far we are into the epoch
-                        if state.height % KAWPOW_EPOCH_LENGTH - (state.height - height_int) < 0:
-                            # We must go back an epoch; recalc
-                            seed_hash = bytes(32)
-                            for _ in range(height_int//KAWPOW_EPOCH_LENGTH):
-                                k = sha3.keccak_256()
-                                k.update(seed_hash)
-                                seed_hash = k.digest()
-                            print(f'Reverted seedhash to {seed_hash}')
-                            state.seedHash = seed_hash
-
+                    # Seed hash of the epoch of this height. Derived from the height each time (a few hundred keccak
+                    # rounds at most): the old update looked at the previous height, so the first job of every epoch
+                    # carried the last epoch's seed and miners hashed it with the wrong DAG.
+                    seed_hash = bytes(32)
+                    for _ in range(height_int // KAWPOW_EPOCH_LENGTH):
+                        k = sha3.keccak_256()
+                        k.update(seed_hash)
+                        seed_hash = k.digest()
+                    state.seedHash = seed_hash
                     # Done with seed hash #
                     state.height = height_int
 
@@ -407,34 +420,42 @@ async def stateUpdater(state: TemplateState, old_states, drop_after, node_url: s
                     arbitrary_data = b'with a little help from http://github.com/kralverde/ravencoin-stratum-proxy'
                     coinbase_script = op_push(len(bip34_height)) + bip34_height + b'\0' + op_push(len(arbitrary_data)) + arbitrary_data
                     coinbase_txin = bytes(32) + b'\xff'*4 + var_int(len(coinbase_script)) + coinbase_script + b'\xff'*4
-                    vout_to_miner = b'\x76\xa9\x14' + base58.b58decode_check(state.address)[1:] + b'\x88\xac'
-                    vout_to_devfund = b'\xa9\x14' + base58.b58decode_check("eHNUGzw8ZG9PGC8gKtnneyMaQXQTtAUm98")[1:] + b'\x87'
+                    vout_to_miner = address_script(state.address, testnet)
+
+                    # coinbasevalue is subsidy + fees + the fee_split pool payout (FP-1). The dev fund share is of
+                    # subsidy + fees only (FP-4), so take the node's minimum instead of 10% of coinbasevalue: that
+                    # paid 10% of the payout to the fund, and the mainnet address on testnet failed
+                    # bad-cb-minerdevfund. A node with no dev fund (regtest) gives no addresses: no output.
+                    devfund_outputs = []
+                    if minerdevfund is None:
+                        if not testnet:  # an older node: the old rule
+                            devfund_outputs.append((int(coinbase_sats_int * 0.1), address_script(FALLBACK_DEVFUND_ADDRESS, False)))
+                    elif minerdevfund.get('addresses'):
+                        devfund_outputs.append((int(minerdevfund['minimumvalue']), address_script(minerdevfund['addresses'][0], testnet)))
+                    miner_sats = coinbase_sats_int - sum(v for v, _ in devfund_outputs)
 
                     # Concerning the default_witness_commitment:
                     # https://github.com/bitcoin/bips/blob/master/bip-0141.mediawiki#commitment-structure
                     # Because the coinbase tx is '00'*32 in witness commit,
                     # We can take what the node gives us directly without changing it
-                    # (This assumes that the txs are in the correct order, but I think
-                    # that is a safe assumption)
+                    outputs = [tx_out(miner_sats, vout_to_miner)]
+                    outputs += [tx_out(v, script) for v, script in devfund_outputs]
+                    # Mineable claims: the miner's own script plus the claim's asset suffix, and the fund output
+                    for claim in mineable_claims[: int(mineable.get('claim_limit', 0))]:
+                        outputs.append(tx_out(0, vout_to_miner + bytes.fromhex(claim['miner_script_suffix'])))
+                        if claim.get('fund_script'):
+                            outputs.append(tx_out(0, bytes.fromhex(claim['fund_script'])))
+                    outputs += [tx_out(0, bytes.fromhex(v)) for v in veto_scripts]
+                    if witness_hex:
+                        outputs.append(tx_out(0, bytes.fromhex(witness_hex)))
+                    vouts = var_int(len(outputs)) + b''.join(outputs)
 
-                    witness_vout = bytes.fromhex(witness_hex)
-
-                    state.coinbase_tx = (int(1).to_bytes(4, 'little') + \
-                                    b'\x00\x01' + \
-                                    b'\x01' + coinbase_txin + \
-                                    b'\x03' + \
-                                        int(coinbase_sats_int*0.9).to_bytes(8, 'little') + op_push(len(vout_to_miner)) + vout_to_miner + \
-                                        int(coinbase_sats_int*0.1).to_bytes(8, 'little') + op_push(len(vout_to_devfund)) + vout_to_devfund + \
-                                        bytes(8) + op_push(len(witness_vout)) + witness_vout + \
-                                    b'\x01\x20' + bytes(32) + bytes(4))
-
-                    coinbase_no_wit = int(1).to_bytes(4, 'little') + \
-                                        b'\x01' + coinbase_txin + \
-                                        b'\x03' + \
-                                            int(coinbase_sats_int*0.9).to_bytes(8, 'little') + op_push(len(vout_to_miner)) + vout_to_miner + \
-                                            int(coinbase_sats_int*0.1).to_bytes(8, 'little') + op_push(len(vout_to_devfund)) + vout_to_devfund + \
-                                            bytes(8) + op_push(len(witness_vout)) + witness_vout + \
-                                        bytes(4)
+                    coinbase_no_wit = int(1).to_bytes(4, 'little') + b'\x01' + coinbase_txin + vouts + bytes(4)
+                    if witness_hex:
+                        state.coinbase_tx = (int(1).to_bytes(4, 'little') + b'\x00\x01' + b'\x01' + coinbase_txin + vouts +
+                                             b'\x01\x20' + bytes(32) + bytes(4))
+                    else:
+                        state.coinbase_tx = coinbase_no_wit
                     state.coinbase_txid = dsha256(coinbase_no_wit)
 
 
