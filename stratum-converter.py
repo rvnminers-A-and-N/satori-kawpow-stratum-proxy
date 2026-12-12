@@ -84,6 +84,65 @@ def tx_out(value: int, script: bytes) -> bytes:
 def dsha256(b):
     return sha256(sha256(b).digest()).digest()
 
+def devfund_outputs(devfund) -> List:
+    """The outputs of a template's `devfund` object (dev_fund, BIP9 bit 22 on Ravencoin and Evrmore) as
+    (value, script) pairs.
+
+    The node resolves the payee list for the template's height: in "split" mode every payee gets its share (the
+    rounding remainder is already in the first payee's amount), in "rotation" mode the one payee whose turn it is gets
+    all of it. Each is paid to its exact script. A list that can't be read raises: its block would be bad-cb-devfund.
+    """
+    mode = devfund.get("mode")
+    outs = devfund.get("outputs") or []
+    if mode not in ("split", "rotation"):
+        raise ValueError(f"devfund mode {mode!r} is not split or rotation")
+    if not outs or (mode == "rotation" and len(outs) != 1):
+        raise ValueError(f"devfund in {mode} mode with {len(outs)} outputs")
+    result = []
+    for o in outs:
+        script = bytes.fromhex(o["script"])
+        amount = int(o["amount"])
+        if not script or amount < 0:
+            raise ValueError(f"devfund output {o!r}")
+        result.append((amount, script))
+    if sum(v for v, _ in result) != int(devfund["amount"]):
+        raise ValueError(f"devfund outputs do not add up to its amount {devfund['amount']}")
+    return result
+
+
+def required_outputs(result, devnet: bool, coinbase_sats: int) -> List:
+    """The dev fund outputs the coinbase must make out of coinbasevalue, as (value, script) pairs.
+
+    coinbasetxn.minerdevfund (Evrmore-based nodes): its minimumvalue to the first address; otherwise this chain's
+    fallback, if it has one. The dev_fund list (`devfund`, Ravencoin and Evrmore once active): every output of it.
+    On Evrmore (and Satori) the list is owed on top of the miner dev fund, in the same output where the script is the
+    same. On Ravencoin the node gives a one-output list also as minerdevfund, for Evrmore pool software: that is a
+    copy of the same output, checked and not paid twice.
+    """
+    minerdevfund = (result.get("coinbasetxn") or {}).get("minerdevfund") or {}
+    devfund = result.get("devfund")
+    outputs = []
+    if minerdevfund.get("addresses"):
+        outputs.append((int(minerdevfund["minimumvalue"]), address_script(minerdevfund["addresses"][0], devnet)))
+    elif CHAINS[CHAIN]["devfund"] and devfund is None:
+        fund_address, share = CHAINS[CHAIN]["devfund"]["test" if devnet else "main"]
+        outputs.append((int(coinbase_sats * share), address_script(fund_address, devnet)))
+    if devfund is not None:
+        listed = devfund_outputs(devfund)
+        if CHAIN == "rvn":
+            if outputs and not any(s == outputs[0][1] and v >= outputs[0][0] for v, s in listed):
+                raise ValueError("coinbasetxn.minerdevfund is not one of the devfund outputs")
+            outputs = listed
+        else:
+            for value, script in listed:
+                if outputs and outputs[0][1] == script:
+                    outputs[0] = (outputs[0][0] + value, script)
+                else:
+                    outputs.append((value, script))
+    if sum(v for v, _ in outputs) > coinbase_sats:
+        raise ValueError("dev fund larger than coinbasevalue")
+    return outputs
+
 def merkle_from_txids(txids: List[bytes]):
     # https://github.com/maaku/python-bitcoin/blob/master/bitcoin/merkle.py
     if not txids:
@@ -447,7 +506,10 @@ async def stateUpdater(
                 veto_scripts: List[str] = feesplit.get("veto_scripts", [])
                 mineable = json_obj["result"].get("mineable") or {}
                 mineable_claims: List = [c for c in mineable.get("claims", []) if c.get("selected")]
-                template_extras = json.dumps([veto_scripts, mineable_claims], sort_keys=True)
+                # The dev funds the node requires, read before the state changes: a template whose fund can't be paid
+                # is refused
+                devfund_outputs_list = required_outputs(json_obj["result"], devnet, coinbase_sats_int)
+                template_extras = json.dumps([veto_scripts, mineable_claims, [(v, s.hex()) for v, s in devfund_outputs_list]], sort_keys=True)
                 coinbase_flags_hex: str = json_obj["result"]["coinbaseaux"]["flags"]
                 target_hex: str = json_obj["result"]["target"]
 
@@ -519,18 +581,10 @@ async def stateUpdater(
                     )
                     vout_to_miner = state.pub_h160
 
-                    # Dev fund: the address and minimum the node gives (Evrmore-based nodes put them in
-                    # coinbasetxn.minerdevfund); otherwise this chain's fallback, if it has one. The miner gets the
-                    # rest of coinbasevalue, so the coinbase never pays more than the node allows (bad-cb-amount).
-                    devfund_outputs = []
-                    minerdevfund = (json_obj["result"].get("coinbasetxn") or {}).get("minerdevfund") or {}
-                    fallback = CHAINS[CHAIN]["devfund"]
-                    if minerdevfund.get("addresses"):
-                        devfund_outputs.append((int(minerdevfund["minimumvalue"]),
-                                                address_script(minerdevfund["addresses"][0], devnet)))
-                    elif fallback:
-                        fund_address, share = fallback["test" if devnet else "main"]
-                        devfund_outputs.append((int(coinbase_sats_int * share), address_script(fund_address, devnet)))
+                    # Dev fund: the miner dev fund and the dev_fund list the node gives (required_outputs), otherwise
+                    # this chain's fallback, if it has one. The miner gets the rest of coinbasevalue, so the coinbase
+                    # never pays more than the node allows (bad-cb-amount).
+                    devfund_outputs = devfund_outputs_list
                     miner_sats = coinbase_sats_int - sum(v for v, _ in devfund_outputs)
                     assert miner_sats >= 0, "dev fund larger than coinbasevalue"
 
